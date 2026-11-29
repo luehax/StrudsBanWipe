@@ -1,0 +1,320 @@
+name: Build StrudsBanWipe JAR
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Generate Plugin Source & Config
+        run: |
+          rm -rf src target pom.xml
+          mkdir -p src/main/java/com/strudsen/banwipe src/main/resources
+
+          cat << 'EOF' > src/main/resources/plugin.yml
+          name: StrudsBanWipe
+          version: 1.0.0
+          main: com.strudsen.banwipe.StrudsBanWipe
+          api-version: '1.21'
+          description: Automatically wipes banned players from baltop, DonutEconomy, StrudSMPCore, StrudsEChest, StrudsHomes, StrudsRanks, and playerdata
+          softdepend: [DonutEconomy, StrudSMPCore, StrudsEChest, StrudsHomes, StrudsRanks]
+          commands:
+            wipeplayer:
+              description: Manually wipe a player's entire account across all Strud SMP plugins
+              usage: /wipeplayer <player>
+              permission: strudsbanwipe.admin
+          permissions:
+            strudsbanwipe.admin:
+              description: Manually wipe player accounts
+              default: op
+          EOF
+
+          cat << 'EOF' > pom.xml
+          <project xmlns="http://maven.apache.org/POM/4.0.0"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+              <modelVersion>4.0.0</modelVersion>
+              <groupId>com.strudsen</groupId>
+              <artifactId>StrudsBanWipe</artifactId>
+              <version>1.0.0</version>
+              <packaging>jar</packaging>
+              <properties>
+                  <maven.compiler.source>21</maven.compiler.source>
+                  <maven.compiler.target>21</maven.compiler.target>
+                  <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+              </properties>
+              <repositories>
+                  <repository>
+                      <id>papermc</id>
+                      <url>https://repo.papermc.io/repository/maven-public/</url>
+                  </repository>
+              </repositories>
+              <dependencies>
+                  <dependency>
+                      <groupId>io.papermc.paper</groupId>
+                      <artifactId>paper-api</artifactId>
+                      <version>1.21.4-R0.1-SNAPSHOT</version>
+                      <scope>provided</scope>
+                  </dependency>
+              </dependencies>
+              <build>
+                  <plugins>
+                      <plugin>
+                          <groupId>org.apache.maven.plugins</groupId>
+                          <artifactId>maven-compiler-plugin</artifactId>
+                          <version>3.13.0</version>
+                      </plugin>
+                  </plugins>
+              </build>
+          </project>
+          EOF
+
+          cat << 'EOF' > src/main/java/com/strudsen/banwipe/StrudsBanWipe.java
+          package com.strudsen.banwipe;
+
+          import net.kyori.adventure.text.Component;
+          import net.kyori.adventure.text.format.NamedTextColor;
+          import net.kyori.adventure.text.format.TextDecoration;
+          import org.bukkit.Bukkit;
+          import org.bukkit.OfflinePlayer;
+          import org.bukkit.Statistic;
+          import org.bukkit.World;
+          import org.bukkit.command.Command;
+          import org.bukkit.command.CommandExecutor;
+          import org.bukkit.command.CommandSender;
+          import org.bukkit.configuration.ConfigurationSection;
+          import org.bukkit.configuration.file.YamlConfiguration;
+          import org.bukkit.entity.Player;
+          import org.bukkit.event.EventHandler;
+          import org.bukkit.event.EventPriority;
+          import org.bukkit.event.Listener;
+          import org.bukkit.event.player.PlayerCommandPreprocessEvent;
+          import org.bukkit.event.player.PlayerKickEvent;
+          import org.bukkit.event.server.ServerCommandEvent;
+          import org.bukkit.plugin.Plugin;
+          import org.bukkit.plugin.java.JavaPlugin;
+          import org.jetbrains.annotations.NotNull;
+
+          import java.io.File;
+          import java.io.IOException;
+          import java.lang.reflect.Method;
+          import java.util.Locale;
+          import java.util.UUID;
+
+          public class StrudsBanWipe extends JavaPlugin implements CommandExecutor, Listener {
+
+              @Override
+              public void onEnable() {
+                  if (getCommand("wipeplayer") != null) {
+                      getCommand("wipeplayer").setExecutor(this);
+                  }
+                  getServer().getPluginManager().registerEvents(this, this);
+                  getLogger().info("StrudsBanWipe enabled! Banned players will be automatically wiped across all plugins.");
+              }
+
+              // ==================== AUTOMATIC BAN DETECTION ====================
+              @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+              public void onPlayerKick(PlayerKickEvent event) {
+                  Player player = event.getPlayer();
+                  // Check 1 tick later so Bukkit's ban list is guaranteed to be updated
+                  Bukkit.getScheduler().runTaskLater(this, () -> {
+                      if (player.isBanned()) {
+                          performFullAccountWipe(player.getUniqueId(), player.getName());
+                      }
+                  }, 1L);
+              }
+
+              @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+              public void onPlayerBanCommand(PlayerCommandPreprocessEvent event) {
+                  handleRawBanCommand(event.getMessage());
+              }
+
+              @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+              public void onConsoleBanCommand(ServerCommandEvent event) {
+                  handleRawBanCommand("/" + event.getCommand());
+              }
+
+              private void handleRawBanCommand(String raw) {
+                  String trimmed = raw.trim();
+                  if (trimmed.startsWith("/")) trimmed = trimmed.substring(1);
+                  String[] parts = trimmed.split("\\s+");
+                  if (parts.length < 2) return;
+
+                  String cmd = parts[0].toLowerCase(Locale.ROOT);
+                  // Strip namespace if e.g. minecraft:ban
+                  if (cmd.contains(":")) cmd = cmd.substring(cmd.indexOf(':') + 1);
+
+                  if (cmd.equals("ban") || cmd.equals("tempban") || cmd.equals("ipban") || cmd.equals("banip")) {
+                      String targetName = parts[1];
+                      Bukkit.getScheduler().runTaskLater(this, () -> {
+                          OfflinePlayer target = Bukkit.getOfflinePlayer(targetName);
+                          if (target.isBanned() || target.hasPlayedBefore() || target.isOnline()) {
+                              performFullAccountWipe(target.getUniqueId(), targetName);
+                          }
+                      }, 2L);
+                  }
+              }
+
+              // ==================== MANUAL /WIPEPLAYER COMMAND ====================
+              @Override
+              public boolean onCommand(@NotNull CommandSender sender, @NotNull Command command, @NotNull String label, @NotNull String[] args) {
+                  if (!sender.isOp() && !sender.hasPermission("strudsbanwipe.admin")) {
+                      sender.sendMessage(Component.text("No permission.", NamedTextColor.RED));
+                      return true;
+                  }
+                  if (args.length != 1) {
+                      sender.sendMessage(Component.text("Usage: /wipeplayer <player>", NamedTextColor.YELLOW));
+                      return true;
+                  }
+                  OfflinePlayer target = Bukkit.getOfflinePlayer(args[0]);
+                  String name = (target.getName() != null) ? target.getName() : args[0];
+                  performFullAccountWipe(target.getUniqueId(), name);
+                  sender.sendMessage(Component.text("Completely wiped ", NamedTextColor.GREEN)
+                          .append(Component.text(name, NamedTextColor.GOLD, TextDecoration.BOLD))
+                          .append(Component.text(" from baltop, inventory, double echest, stats, Sins, homes & ranks!", NamedTextColor.GREEN)));
+                  return true;
+              }
+
+              // ==================== FULL ACCOUNT WIPE ENGINE ====================
+              public void performFullAccountWipe(UUID uuid, String playerName) {
+                  String uuidStr = uuid.toString();
+                  getLogger().warning("Wiping entire server account for banned player: " + playerName + " (" + uuidStr + ")");
+
+                  // 1. Live online player wipe (inventory, armor, offhand, vanilla echest, XP, vanilla stats)
+                  Player online = Bukkit.getPlayer(uuid);
+                  if (online != null) {
+                      online.getInventory().clear();
+                      online.getInventory().setArmorContents(null);
+                      online.getInventory().setItemInOffHand(null);
+                      online.getEnderChest().clear();
+                      online.setLevel(0);
+                      online.setExp(0f);
+                      online.setTotalExperience(0);
+                      try {
+                          online.setStatistic(Statistic.PLAYER_KILLS, 0);
+                          online.setStatistic(Statistic.DEATHS, 0);
+                          online.setStatistic(Statistic.MOB_KILLS, 0);
+                          online.setStatistic(Statistic.PLAY_ONE_MINUTE, 0);
+                      } catch (Exception ignored) {}
+                  }
+
+                  // 2. DonutEconomy live API + balances.yml, playtime.yml, auctions.yml & orders.yml
+                  Plugin eco = Bukkit.getPluginManager().getPlugin("DonutEconomy");
+                  if (eco != null) {
+                      try {
+                          Method wipeMethod = eco.getClass().getMethod("wipeAccount", UUID.class);
+                          wipeMethod.invoke(eco, uuid);
+                      } catch (Exception ignored) {
+                          // Fallback if wipeAccount wasn't added yet: set balance to 0
+                          try {
+                              Method setBal = eco.getClass().getMethod("setBalance", UUID.class, long.class);
+                              setBal.invoke(eco, uuid, 0L);
+                          } catch (Exception ignored2) {}
+                      }
+
+                      removeKeyFromYaml(new File(eco.getDataFolder(), "balances.yml"), uuidStr);
+                      removeKeyFromYaml(new File(eco.getDataFolder(), "playtime.yml"), uuidStr);
+                      wipeFromAuctionsYaml(new File(eco.getDataFolder(), "auctions.yml"), uuidStr);
+                      wipeFromOrdersYaml(new File(eco.getDataFolder(), "orders.yml"), uuidStr);
+                  }
+
+                  // 3. StrudSMPCore (Sins, kills, deaths, blocks, settings)
+                  Plugin core = Bukkit.getPluginManager().getPlugin("StrudSMPCore");
+                  if (core != null) {
+                      removeKeyFromYaml(new File(core.getDataFolder(), "playerdata.yml"), uuidStr);
+                  }
+
+                  // 4. StrudsEChest (54-slot Double Ender Chest)
+                  Plugin echest = Bukkit.getPluginManager().getPlugin("StrudsEChest");
+                  if (echest != null) {
+                      removeKeyFromYaml(new File(echest.getDataFolder(), "echests.yml"), uuidStr);
+                  }
+
+                  // 5. StrudsHomes (All saved homes)
+                  Plugin homes = Bukkit.getPluginManager().getPlugin("StrudsHomes");
+                  if (homes != null) {
+                      removeKeyFromYaml(new File(homes.getDataFolder(), "homes.yml"), uuidStr);
+                  }
+
+                  // 6. StrudsRanks (Reset rank)
+                  Plugin ranks = Bukkit.getPluginManager().getPlugin("StrudsRanks");
+                  if (ranks != null) {
+                      removeKeyFromYaml(new File(ranks.getDataFolder(), "ranks.yml"), uuidStr);
+                  }
+
+                  // 7. Delete world playerdata & stats files (wipes offline player inventories & vanilla echest!)
+                  Bukkit.getScheduler().runTaskLater(this, () -> {
+                      for (World world : Bukkit.getWorlds()) {
+                          File pdFile = new File(new File(world.getWorldFolder(), "playerdata"), uuidStr + ".dat");
+                          if (pdFile.exists()) pdFile.delete();
+                          File pdOld = new File(new File(world.getWorldFolder(), "playerdata"), uuidStr + ".dat_old");
+                          if (pdOld.exists()) pdOld.delete();
+                          File statsFile = new File(new File(world.getWorldFolder(), "stats"), uuidStr + ".json");
+                          if (statsFile.exists()) statsFile.delete();
+                      }
+                  }, 5L);
+
+                  Bukkit.broadcast(Component.text("✖ ", NamedTextColor.RED, TextDecoration.BOLD)
+                          .append(Component.text(playerName, NamedTextColor.GOLD, TextDecoration.BOLD))
+                          .append(Component.text(" has been banned and their entire account was wiped!", NamedTextColor.RED)));
+              }
+
+              private void removeKeyFromYaml(File file, String key) {
+                  if (file == null || !file.exists()) return;
+                  YamlConfiguration yaml = YamlConfiguration.loadConfiguration(file);
+                  if (yaml.contains(key)) {
+                      yaml.set(key, null);
+                      try { yaml.save(file); } catch (IOException ignored) {}
+                  }
+              }
+
+              private void wipeFromAuctionsYaml(File file, String uuidStr) {
+                  if (file == null || !file.exists()) return;
+                  YamlConfiguration yaml = YamlConfiguration.loadConfiguration(file);
+                  ConfigurationSection sec = yaml.getConfigurationSection("listings");
+                  if (sec == null) return;
+                  boolean changed = false;
+                  for (String id : sec.getKeys(false)) {
+                      if (uuidStr.equals(sec.getString(id + ".seller"))) {
+                          sec.set(id, null);
+                          changed = true;
+                      }
+                  }
+                  if (changed) {
+                      try { yaml.save(file); } catch (IOException ignored) {}
+                  }
+              }
+
+              private void wipeFromOrdersYaml(File file, String uuidStr) {
+                  if (file == null || !file.exists()) return;
+                  YamlConfiguration yaml = YamlConfiguration.loadConfiguration(file);
+                  ConfigurationSection sec = yaml.getConfigurationSection("orders");
+                  if (sec == null) return;
+                  boolean changed = false;
+                  for (String id : sec.getKeys(false)) {
+                      if (uuidStr.equals(sec.getString(id + ".owner"))) {
+                          sec.set(id, null);
+                          changed = true;
+                      }
+                  }
+                  if (changed) {
+                      try { yaml.save(file); } catch (IOException ignored) {}
+                  }
+              }
+          }
+          EOF
+
+      - name: Compile JAR
+        run: mvn clean package
+
+      - name: Upload Plugin JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: StrudsBanWipe-1.0.0
+          path: target/StrudsBanWipe-1.0.0.jar
